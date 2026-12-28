@@ -8,9 +8,10 @@
 namespace {
     constexpr std::uintptr_t kHookAddr   = 0x0051565C;
     constexpr std::uintptr_t kPlayerPed  = 0x00B6F5F0;
-    constexpr std::size_t    kPatchSize  = 5; // 5 байт под относительный jmp
+    constexpr std::size_t    kPatchSize  = 5;
+    constexpr std::size_t    kTrampExtra = 16; // запас под копию байтов + jmp назад
 
-    std::uintptr_t   g_return_addr = 0;
+    std::uint8_t*    g_trampoline  = nullptr;
     std::uint8_t     g_stolen_bytes[kPatchSize]{};
     std::atomic_bool g_busy{ false };
 
@@ -49,8 +50,7 @@ namespace {
         }
     }
 
-    // Голый переходник: сохраняем регистры, зовём C++ обработчик, восстанавливаем регистры
-    __declspec(naked) void hook_trampoline() {
+    __declspec(naked) void hook_entry() {
         __asm {
             pushad
             pushfd
@@ -64,9 +64,7 @@ namespace {
             popfd
             popad
 
-            // Возврат на оригинальную инструкцию (для теста; если по адресу 0x0051565C
-            // затёртая инструкция не 5 байт, её нужно будет продублировать в трамплин)
-            jmp [g_return_addr]
+            jmp [g_trampoline]
         }
     }
 
@@ -80,27 +78,48 @@ namespace {
         for (std::size_t i = 0; i < kPatchSize; ++i)
             g_stolen_bytes[i] = target[i];
 
-        g_return_addr = kHookAddr + kPatchSize;
+        // Выделяем исполняемый трамплин: оригинальные байты + jmp на (kHookAddr + 5)
+        auto* tramp = static_cast<std::uint8_t*>(
+            VirtualAlloc(nullptr, kPatchSize + kTrampExtra, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        );
+        if (!tramp) {
+            VirtualProtect(target, kPatchSize, old_protect, &old_protect);
+            return false;
+        }
 
-        // Относительный JMP (0xE9) на hook_trampoline
+        for (std::size_t i = 0; i < kPatchSize; ++i)
+            tramp[i] = g_stolen_bytes[i];
+
+        const std::uintptr_t resume_addr = kHookAddr + kPatchSize;
+        tramp[kPatchSize] = 0xE9;
+        *reinterpret_cast<std::int32_t*>(tramp + kPatchSize + 1) =
+            static_cast<std::int32_t>(resume_addr - (reinterpret_cast<std::uintptr_t>(tramp) + kPatchSize + 5));
+
+        g_trampoline = tramp;
+
+        // Патчим целевой адрес на наш вход
         target[0] = 0xE9;
         *reinterpret_cast<std::int32_t*>(target + 1) =
-            static_cast<std::int32_t>(reinterpret_cast<std::uintptr_t>(hook_trampoline) - (kHookAddr + 5));
+            static_cast<std::int32_t>(reinterpret_cast<std::uintptr_t>(hook_entry) - (kHookAddr + 5));
 
         VirtualProtect(target, kPatchSize, old_protect, &old_protect);
+        FlushInstructionCache(GetCurrentProcess(), target, kPatchSize);
+        FlushInstructionCache(GetCurrentProcess(), tramp, kPatchSize + kTrampExtra);
         return true;
     }
 
     void remove_hook() {
         DWORD old_protect = 0;
         auto* target = reinterpret_cast<std::uint8_t*>(kHookAddr);
-        if (!VirtualProtect(target, kPatchSize, PAGE_EXECUTE_READWRITE, &old_protect))
-            return;
-
-        for (std::size_t i = 0; i < kPatchSize; ++i)
-            target[i] = g_stolen_bytes[i];
-
-        VirtualProtect(target, kPatchSize, old_protect, &old_protect);
+        if (VirtualProtect(target, kPatchSize, PAGE_EXECUTE_READWRITE, &old_protect)) {
+            for (std::size_t i = 0; i < kPatchSize; ++i)
+                target[i] = g_stolen_bytes[i];
+            VirtualProtect(target, kPatchSize, old_protect, &old_protect);
+        }
+        if (g_trampoline) {
+            VirtualFree(g_trampoline, 0, MEM_RELEASE);
+            g_trampoline = nullptr;
+        }
     }
 }
 
