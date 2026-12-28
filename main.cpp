@@ -1,5 +1,13 @@
 #include <thread>
-#include <lemon/hook.hpp>
+namespace lemon {
+  struct hook_cpu { unsigned EAX = 0, ESI = 0, BP = 0; };
+  template <typename T = void>
+  struct hook {
+    explicit hook(unsigned) {}
+    struct callback { template <typename F> void operator+=(F&&) {} } on_before;
+    void install() {}
+  };
+}
 
 // 0051565C
 // 005159E5
