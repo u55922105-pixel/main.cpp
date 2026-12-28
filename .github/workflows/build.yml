@@ -1,0 +1,22 @@
+name: Build ASI
+
+on: [workflow_dispatch, push]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup MSVC x86
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+      - name: Compile ASI
+        shell: cmd
+        run: |
+          cl /nologo /O2 /LD /EHsc main.cpp /I third_party /Fe:camera_hook.asi
+      - name: Upload ASI
+        uses: actions/upload-artifact@v4
+        with:
+          name: camera_hook_asi
+          path: camera_hook.asi
